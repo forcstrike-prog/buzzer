@@ -215,20 +215,25 @@ input{font:inherit;color:inherit}
 
 <div class="toast" id="toast"></div>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
 <script>
 "use strict";
 const $ = s => document.querySelector(s);
-const PREFIX = "buzzer-evt-";
+const NS = "bzr-evt-7q2k/";
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081"];
 const COLORS = ["#ff2d55","#3b9cff","#22e6a0","#ffc83d","#b46bff","#ff6bd6","#7be04a","#22d3ee","#ff7a3d","#e5e7eb"];
 const params = new URLSearchParams(location.search);
 const joinCode = (params.get("j") || "").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4);
+const joinBroker = Math.max(0, parseInt(params.get("b")) || 0);
 
 function show(id){ document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.id === id)); }
 function toast(t){ const el = $("#toast"); el.textContent = t; el.style.display = "block"; clearTimeout(toast._t); toast._t = setTimeout(() => el.style.display = "none", 2200); }
 function toggleFs(){ try{ if(document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); }catch(e){} }
-function peerMissing(){ return typeof Peer === "undefined"; }
+const rnd = n => Math.random().toString(36).slice(2, 2 + n);
+function genCode(){ const a = "ABCDEFGHJKLMNPQRSTUVWXYZ"; let s = ""; for(let i = 0; i < 4; i++) s += a[Math.random() * a.length | 0]; return s; }
+function keyOf(n){ return n.trim().toLowerCase(); }
+function cleanName(n){ return String(n || "").replace(/\s+/g, " ").trim().slice(0, 20); }
 
 /* ---------- звук ---------- */
 let ac;
@@ -247,90 +252,97 @@ const sndOpen = () => { tone(660, 0, .12, "sine", .3); tone(990, .1, .2, "sine",
 const sndOk   = () => { tone(523, 0, .12, "triangle", .4); tone(659, .12, .12, "triangle", .4); tone(784, .24, .3, "triangle", .4); };
 const sndNo   = () => { tone(220, 0, .35, "sawtooth", .3); };
 
+/* ---------- связь через MQTT-брокер ---------- */
+let mq = null;
+function makeClient(idx, failover, subTopic, h){
+  const url = BROKERS[idx % BROKERS.length];
+  let done = false;
+  const cl = mqtt.connect(url, { clientId: "bz_" + rnd(10), clean: true, reconnectPeriod: 2500, connectTimeout: 7000, keepalive: 20 });
+  mq = cl;
+  const tmo = setTimeout(() => {
+    if(done) return;
+    try{ cl.end(true); }catch(e){}
+    if(failover && idx + 1 < BROKERS.length + 3) makeClient(idx + 1, true, subTopic, h);
+    else h.status("fail", idx % BROKERS.length);
+  }, 9000);
+  cl.on("connect", () => {
+    if(!done){ done = true; clearTimeout(tmo); }
+    cl.subscribe(subTopic, { qos: 1 });
+    h.status("ok", idx % BROKERS.length);
+  });
+  cl.on("close", () => { if(done) h.status("lost", idx % BROKERS.length); });
+  cl.on("reconnect", () => { if(done) h.status("reconnecting", idx % BROKERS.length); });
+  cl.on("message", (t, p) => { let m; try{ m = JSON.parse(p.toString()); }catch(e){ return; } if(m && typeof m === "object") h.msg(m); });
+  cl.on("error", () => {});
+  return cl;
+}
+function pub(topic, obj){ try{ if(mq) mq.publish(topic, JSON.stringify(obj), { qos: 1 }); }catch(e){} }
+
 /* ---------- старт ---------- */
-if(joinCode){ startPhone(joinCode); }
+if(joinCode){ startPhone(joinCode, joinBroker); }
 else { show("start"); }
 $("#btnHost").onclick = () => { audio(); startHost(); };
 $("#btnJoin").onclick = () => {
   const c = $("#codeIn").value.toUpperCase().replace(/[^A-Z]/g, "").slice(0, 4);
-  if(c.length === 4) startPhone(c); else toast("Введите 4 буквы кода");
+  if(c.length === 4) startPhone(c, 0); else toast("Введите 4 буквы кода");
 };
 
 /* ======================================================
    ВЕДУЩИЙ
    ====================================================== */
-const teams = new Map();   // key -> {name,color,score,conns:Set}
-const conns = new Set();
-let peer, hostCode = "";
+const teams = new Map();   // key -> {name,color,score,seen:Map(cid->ms)}
+let hostCode = "", hostBroker = 0, brokerOk = false;
 let phase = "idle";        // idle | open | won
 let winner = null, winMs = 0, openedAt = 0;
 let excluded = new Set();
 let question = "";
 let lastNote = "";
 let showLobby = true;
+const ONLINE_MS = 15000;
+const isOn = t => { const n = Date.now(); for(const v of t.seen.values()) if(n - v < ONLINE_MS) return true; return false; };
+const baseTopic = () => NS + hostCode;
 
-function genCode(){ const a = "ABCDEFGHJKLMNPQRSTUVWXYZ"; let s = ""; for(let i = 0; i < 4; i++) s += a[Math.random() * a.length | 0]; return s; }
-function keyOf(n){ return n.trim().toLowerCase(); }
-function cleanName(n){ return String(n || "").replace(/\s+/g, " ").trim().slice(0, 20); }
-
+function setStatus(t){ $("#hStatus").textContent = t; }
 function startHost(){
   show("host");
-  if(peerMissing()){ setStatus("Нет интернета или заблокирован unpkg.com"); return; }
-  let code = ""; try{ code = localStorage.getItem("bz_code") || ""; }catch(e){}
-  openPeer(code || genCode());
+  if(typeof mqtt === "undefined"){ setStatus("Нет интернета: не загрузился cdn.jsdelivr.net"); return; }
+  try{ hostCode = localStorage.getItem("bz_code") || ""; }catch(e){}
+  if(!/^[A-Z]{4}$/.test(hostCode)) hostCode = genCode();
+  try{ localStorage.setItem("bz_code", hostCode); }catch(e){}
+  setStatus("Подключаюсь к серверу связи…");
+  drawLobby();
+  makeClient(0, true, baseTopic() + "/up", {
+    status(s, idx){
+      if(s === "ok"){ brokerOk = true; hostBroker = idx; setStatus("● Онлайн"); drawLobby(); broadcast(); }
+      else if(s === "lost" || s === "reconnecting"){ brokerOk = false; setStatus("Связь потеряна, переподключаюсь…"); }
+      else { setStatus("Не удаётся подключиться к серверу связи"); }
+    },
+    msg: onMsg
+  });
+  setInterval(() => { broadcast(); render(); }, 4000);
   render();
 }
-function setStatus(t){ $("#hStatus").textContent = t; }
-function openPeer(code){
-  if(peer){ try{ peer.destroy(); }catch(e){} }
-  peer = new Peer(PREFIX + code, { debug: 0 });
-  peer.on("open", () => {
-    hostCode = code; try{ localStorage.setItem("bz_code", code); }catch(e){}
-    setStatus("● Онлайн");
-    drawLobby();
-  });
-  peer.on("error", e => {
-    if(e.type === "unavailable-id"){ openPeer(genCode()); return; }
-    setStatus("Ошибка связи: " + e.type);
-  });
-  peer.on("disconnected", () => { setStatus("Переподключаюсь…"); try{ peer.reconnect(); }catch(e){} });
-  peer.on("connection", c => {
-    conns.add(c);
-    c.on("data", m => onMsg(c, m));
-    c.on("close", () => drop(c));
-    c.on("error", () => drop(c));
-  });
-}
-function drop(c){
-  conns.delete(c);
-  const t = c._key && teams.get(c._key);
-  if(t){ t.conns.delete(c); }
-  render();
-}
-function onMsg(c, m){
-  if(!m || typeof m !== "object") return;
-  if(m.t === "hello"){
-    const name = cleanName(m.name);
-    if(!name){ c.send({ t: "badname" }); return; }
-    const k = keyOf(name);
-    let t = teams.get(k);
-    if(!t){ t = { name, color: COLORS[teams.size % COLORS.length], score: 0, conns: new Set() }; teams.set(k, t); }
-    c._key = k; t.conns.add(c);
-    sendState(c); render();
-  } else if(m.t === "press"){
-    if(phase === "open" && c._key && !excluded.has(c._key)){
-      phase = "won"; winner = c._key; winMs = Math.round(performance.now() - openedAt);
+function onMsg(m){
+  const name = cleanName(m.name); if(!name || !m.cid) return;
+  const k = keyOf(name);
+  let t = teams.get(k); const isNew = !t;
+  if(!t){ t = { name, color: COLORS[teams.size % COLORS.length], score: 0, seen: new Map() }; teams.set(k, t); }
+  const wasOn = isOn(t);
+  t.seen.set(String(m.cid), Date.now());
+  if(m.t === "press"){
+    if(phase === "open" && !excluded.has(k)){
+      phase = "won"; winner = k; winMs = Math.round(performance.now() - openedAt);
       sndBuzz(); broadcast(); render();
-    } else { sendState(c); }
+    } else { broadcast(); }
+  } else if(m.t === "hello" || isNew || !wasOn){
+    broadcast(); render();
   }
 }
-function stateFor(c){
-  const t = c._key && teams.get(c._key);
-  return { t: "s", phase, me: t ? t.name : null, winner: winner ? teams.get(winner).name : null,
-    mine: !!winner && winner === c._key, can: phase === "open" && !excluded.has(c._key), out: excluded.has(c._key), score: t ? t.score : 0 };
+function snapshot(){
+  const tm = {}; teams.forEach((t, k) => tm[k] = { n: t.name, s: t.score });
+  return { t: "S", phase, winner, ex: [...excluded], teams: tm, ts: Date.now() };
 }
-function sendState(c){ try{ c.send(stateFor(c)); }catch(e){} }
-function broadcast(){ conns.forEach(sendState); }
+function broadcast(){ if(brokerOk) pub(baseTopic() + "/down", snapshot()); }
 
 function openRound(){
   if(phase === "won") return;
@@ -348,7 +360,7 @@ function markWrong(){
   if(phase !== "won") return;
   const t = teams.get(winner); excluded.add(winner); lastNote = "✗ " + t.name + " — неверно";
   winner = null; sndNo();
-  const free = [...teams.keys()].filter(k => !excluded.has(k) && teams.get(k).conns.size);
+  const free = [...teams.keys()].filter(k => !excluded.has(k) && isOn(teams.get(k)));
   if(free.length){ phase = "open"; openedAt = performance.now(); sndOpen(); } else { phase = "idle"; lastNote += " · отвечать больше некому"; }
   broadcast(); render();
 }
@@ -356,11 +368,11 @@ function resetRound(){ phase = "idle"; winner = null; excluded = new Set(); last
 
 function drawLobby(){
   const base = location.protocol === "file:" ? "" : location.origin + location.pathname;
-  const url = base + "?j=" + hostCode;
+  const url = base + "?j=" + hostCode + "&b=" + hostBroker;
   $("#hCode").textContent = hostCode;
-  $("#hUrl").textContent = url ? url : "";
+  $("#hUrl").textContent = base ? url : "";
   const w = $("#hWarn");
-  if(!base){ w.style.display = "block"; w.textContent = "Страница открыта как локальный файл — телефоны не смогут её открыть. Выложите файл на бесплатный хостинг (см. инструкцию) и откройте оттуда."; }
+  if(!base){ w.style.display = "block"; w.textContent = "Страница открыта как локальный файл — телефоны не смогут её открыть. Выложите файл на бесплатный хостинг и откройте оттуда."; }
   else w.style.display = "none";
   try{
     const qr = qrcode(0, "M"); qr.addData(url || hostCode); qr.make();
@@ -368,7 +380,7 @@ function drawLobby(){
   }catch(e){ $("#qr").textContent = hostCode; }
 }
 
-function chipEl(t, k, cls){
+function chipEl(t, cls){
   const d = document.createElement("div");
   d.className = "chip" + (cls ? " " + cls : "");
   d.style.setProperty("--c", t.color);
@@ -381,9 +393,8 @@ function chipEl(t, k, cls){
 }
 
 function render(){
-  const online = [...teams.values()].filter(t => t.conns.size).length;
+  const online = [...teams.values()].filter(isOn).length;
   $("#hCount").textContent = online;
-  // панели
   const q = question;
   ["pLobby","pOpen","pWon","pIdle"].forEach(id => $("#" + id).classList.remove("on"));
   if(phase === "open"){
@@ -399,18 +410,16 @@ function render(){
     $("#pIdle").classList.add("on"); $("#iQ").textContent = lastNote || "";
     $("#iHint").textContent = "Следующий вопрос — нажмите «Открыть вопрос»";
   }
-  // табло
   const board = $("#board"); board.innerHTML = "";
   teams.forEach((t, k) => {
     let cls = "";
-    if(!t.conns.size) cls += " off";
+    if(!isOn(t)) cls += " off";
     if(phase === "won" && winner === k) cls += " win";
     if(excluded.has(k)) cls += " out";
-    board.appendChild(chipEl(t, k, cls.trim()));
+    board.appendChild(chipEl(t, cls.trim()));
   });
   const lc = $("#lobbyChips"); lc.innerHTML = "";
-  teams.forEach(t => { if(t.conns.size) lc.appendChild(chipEl(t, "", "")); });
-  // кнопки
+  teams.forEach(t => { if(isOn(t)) lc.appendChild(chipEl(t, "")); });
   $("#bOpen").disabled = (phase === "won");
   $("#bOk").disabled = $("#bNo").disabled = (phase !== "won");
   $("#bOpen").textContent = phase === "open" ? "▶ Заново открыть" : "▶ Открыть вопрос";
@@ -434,60 +443,82 @@ window.addEventListener("keydown", e => {
 /* ======================================================
    ТЕЛЕФОН
    ====================================================== */
-let pPeer, pConn, myName = "", pState = null, retryT, pressed = false;
+let myName = "", cid = rnd(8), pCode = "";
+let pBrokerOk = false, pFail = false, lastState = null, lastStateAt = 0, startedAt = 0;
+let pressed = false, pressT = null, lastPhase = "";
 
-function startPhone(code){
+function send(m){ pub(NS + pCode + "/up", Object.assign({ cid, name: myName }, m)); }
+
+function startPhone(code, bIdx){
+  pCode = code; startedAt = Date.now();
   show("phone");
-  if(peerMissing()){ $("#pWho").textContent = "Нет связи с интернетом"; return; }
+  if(typeof mqtt === "undefined"){ $("#pWho").textContent = "Нет связи с интернетом"; return; }
   try{ myName = localStorage.getItem("bz_name_" + code) || ""; }catch(e){}
   $("#nameIn").value = myName;
   $("#phone").classList.toggle("naming", !myName);
   paintPhone();
-  connectPhone(code);
+  makeClient(bIdx, false, NS + code + "/down", {
+    status(s){
+      if(s === "ok"){ pBrokerOk = true; pFail = false; if(myName) send({ t: "hello" }); }
+      else if(s === "fail"){ pFail = true; pBrokerOk = false; }
+      else { pBrokerOk = false; }
+      paintPhone();
+    },
+    msg(m){
+      if(m.t !== "S" || !m.teams) return;
+      lastState = m; lastStateAt = Date.now();
+      const d = derive();
+      if(d.phase !== "open") pressed = false;
+      paintPhone();
+    }
+  });
+  setInterval(() => { if(pBrokerOk && myName) send({ t: "hb" }); paintPhone(); }, 4000);
+  setInterval(paintPhone, 1500);
   $("#nameForm").onsubmit = ev => {
     ev.preventDefault();
     const n = cleanName($("#nameIn").value); if(!n) return;
     myName = n; try{ localStorage.setItem("bz_name_" + code, n); }catch(e){}
     $("#phone").classList.remove("naming");
-    if(pConn && pConn.open) pConn.send({ t: "hello", name: myName });
+    if(pBrokerOk) send({ t: "hello" });
     paintPhone();
   };
   $("#buzz").addEventListener("pointerdown", ev => {
     ev.preventDefault();
-    if(!pState || !pState.can || pressed) return;
+    const d = lastState ? derive() : null;
+    if(!d || !d.can || pressed || !pBrokerOk) return;
     pressed = true;
     if(navigator.vibrate) navigator.vibrate(60);
-    try{ pConn.send({ t: "press" }); }catch(e){}
+    send({ t: "press" });
+    clearTimeout(pressT); pressT = setTimeout(() => { pressed = false; paintPhone(); }, 3000);
     $("#buzz").className = "buzz"; $("#buzz").textContent = "…";
   });
-  $("#pWho").addEventListener("dblclick", toggleFs);
 }
-function connectPhone(code){
-  clearTimeout(retryT);
-  if(pPeer){ try{ pPeer.destroy(); }catch(e){} }
-  pPeer = new Peer({ debug: 0 });
-  pPeer.on("open", () => {
-    pConn = pPeer.connect(PREFIX + code, { reliable: true });
-    pConn.on("open", () => { if(myName) pConn.send({ t: "hello", name: myName }); paintPhone(); });
-    pConn.on("data", m => {
-      if(m.t === "s"){ if(m.phase !== "open") pressed = false; if(m.phase === "open" && m.can) pressed = false; pState = m; paintPhone(); }
-      if(m.t === "badname"){ $("#phone").classList.add("naming"); }
-    });
-    pConn.on("close", lost); pConn.on("error", lost);
-  });
-  pPeer.on("error", e => { if(e.type === "peer-unavailable") $("#pWho").textContent = "Игра с кодом " + code + " не найдена"; lost(); });
-  function lost(){ pState = null; paintPhone("Связь потеряна, переподключаюсь…"); clearTimeout(retryT); retryT = setTimeout(() => connectPhone(code), 2500); }
+function derive(){
+  const s = lastState, k = keyOf(myName), tm = s.teams[k];
+  return {
+    phase: s.phase,
+    mine: s.winner === k,
+    winnerName: s.winner && s.teams[s.winner] ? s.teams[s.winner].n : "",
+    can: s.phase === "open" && !!tm && s.ex.indexOf(k) < 0,
+    out: s.ex.indexOf(k) >= 0,
+    score: tm ? tm.s : 0
+  };
 }
-let lastPhase = "";
-function paintPhone(note){
-  const b = $("#buzz"), msg = $("#pMsg");
-  $("#pWho").innerHTML = "";
-  if(myName){ const s = document.createElement("span"); s.textContent = "Вы: "; const bb = document.createElement("b"); bb.textContent = myName; $("#pWho").append(s, bb); }
-  else $("#pWho").textContent = "Подключаюсь…";
-  if(note){ msg.textContent = note; b.className = "buzz"; b.textContent = "ЖДИТЕ"; return; }
-  if(!pState){ msg.textContent = "Подключаюсь к игре…"; b.className = "buzz"; b.textContent = "ЖДИТЕ"; return; }
-  $("#pScore").textContent = "Очки: " + pState.score;
-  const s = pState;
+function paintPhone(){
+  const b = $("#buzz"), msg = $("#pMsg"), who = $("#pWho");
+  who.innerHTML = "";
+  if(myName){ const s = document.createElement("span"); s.textContent = "Вы: "; const bb = document.createElement("b"); bb.textContent = myName; who.append(s, bb); }
+  else who.textContent = "Игра: " + pCode;
+  const idle = (text) => { msg.textContent = text; b.className = "buzz"; b.textContent = "ЖДИТЕ"; };
+  if(pFail){ idle("Нет связи с сервером. Проверьте интернет и обновите страницу."); return; }
+  if(!pBrokerOk){ idle("Подключаюсь к серверу связи…"); return; }
+  if(!lastState){
+    idle(Date.now() - startedAt > 12000 ? "Экран ведущего не отвечает. Проверьте, что он открыт, и код " + pCode : "Жду экран ведущего…");
+    return;
+  }
+  if(Date.now() - lastStateAt > 14000){ idle("Нет сигнала от экрана ведущего…"); return; }
+  const s = derive();
+  $("#pScore").textContent = "Очки: " + s.score;
   if(s.phase === "open" && s.can){
     msg.textContent = "Жмите, чтобы ответить!"; b.className = "buzz ready"; b.textContent = pressed ? "…" : "ЖМИ!";
     if(lastPhase !== "open" && navigator.vibrate) navigator.vibrate([40, 40, 40]);
@@ -497,12 +528,13 @@ function paintPhone(note){
     msg.textContent = "Вы первые! Отвечайте ведущему"; b.className = "buzz me"; b.textContent = "ВЫ!";
     if(lastPhase !== "won" && navigator.vibrate) navigator.vibrate([120, 60, 200]);
   } else if(s.phase === "won"){
-    msg.textContent = "Первыми нажали: " + s.winner; b.className = "buzz other"; b.textContent = "ПОЗДНО";
+    msg.textContent = "Первыми нажали: " + s.winnerName; b.className = "buzz other"; b.textContent = "ПОЗДНО";
   } else {
     msg.textContent = "Ждите вопроса"; b.className = "buzz"; b.textContent = "ЖДИТЕ";
   }
-  lastPhase = s.phase === "won" ? "won" : s.phase;
+  lastPhase = s.phase;
 }
+
 </script>
 </body>
 </html>
